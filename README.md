@@ -46,6 +46,13 @@ examples/
 helm install [RELEASE_NAME] oci://ghcr.io/prometheus-community/charts/kube-prometheus-stack
 ```
 
+2. Optional, only for [snapshots](#snapshots-and-restore): [SnapScheduler](https://backube.github.io/snapscheduler/), plus the `VolumeSnapshot` CRDs and a snapshot controller. AKS ships the CRDs and controller. On EKS, install the `snapshot-controller` add-on.
+
+```
+helm repo add backube https://backube.github.io/helm-charts/
+helm install snapscheduler backube/snapscheduler -n snapscheduler --create-namespace
+```
+
 ### Install from the Helm repository
 
 The chart is published to a Helm repository on each release, so you can install it without cloning this repo:
@@ -99,6 +106,45 @@ helm template jf ./charts/ethereum-helm-charts \
   --values ./examples/mainnet/base/azure.yaml \
   --values ./examples/clients/nethermind-teku.yaml
 ```
+
+## Snapshots and restore
+
+On `aws` and `azure`, the chart can snapshot the elc and clc disks on a schedule using [SnapScheduler](https://backube.github.io/snapscheduler/), and can create a disk from one of those snapshots. SnapScheduler isn't a dependency of the chart. Install it in the cluster yourself (see [Requirements](#requirements)), the same way as kube-prometheus-stack for the ServiceMonitor. Without it, a release with snapshots turned on fails with `no matches for kind "SnapshotSchedule"`. [besu-kubernetes](https://github.com/Consensys-Incorporated/besu-kubernetes) uses the same `snapshot` / `restore` values.
+
+You usually only snapshot one source-of-truth node per network, then restore other nodes from it to skip the initial sync.
+
+**Taking snapshots.** Turn it on in `global`, which covers both clients:
+
+```yaml
+global:
+  snapshot:
+    enabled: true
+    schedule: "@daily"          # @hourly | @daily | @weekly
+```
+
+For each client this creates:
+- a `<name>-vsc` VolumeSnapshotClass for the disk's CSI driver (`ebs.csi.aws.com` or `disk.csi.azure.com`). On AWS the snapshots are tagged with the node's name, network, client, storage format and sync mode;
+- a `<name>-vss` SnapshotSchedule. It keeps snapshots for a week (`expires: 168h`), and at most 10;
+- a `schedule/<hourly|daily|weekly>: enabled` label on the PVC, which the schedule selects on. That's why only the three shortcuts work: a cron string isn't a valid label.
+
+Check it with `kubectl get snapshotschedule -n <namespace>` (`status.nextSnapshotTime`) and `kubectl get volumesnapshot -n <namespace>`. A new snapshot isn't usable straight away. The cloud copies the data in the background, and you can only restore from it once `READYTOUSE` is `true`. Snapshots are crash-consistent, since they're taken while the clients are running.
+
+**Restoring a disk.** Set the snapshot per client:
+
+```yaml
+elc:
+  restore:
+    enabled: true
+    snapshot: <volumesnapshot-name>   # a ready VolumeSnapshot in the release namespace
+clc:
+  restore:
+    enabled: true
+    snapshot: <volumesnapshot-name>
+```
+
+The snapshot becomes the PVC's `dataSource`. Kubernetes only uses it when the PVC is created, so it applies to a new release, or after you delete the existing PVC. The restored node has to run the same client and storage format as the node the snapshot came from.
+
+See [SnapScheduler usage](https://backube.github.io/snapscheduler/usage.html) and [Kubernetes volume snapshots](https://kubernetes.io/docs/concepts/storage/volume-snapshots/).
 
 ## ArgoCD / GitOps
 

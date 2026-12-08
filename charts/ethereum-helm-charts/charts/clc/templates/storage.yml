@@ -74,8 +74,8 @@ spec:
   resources: 
     requests:
       storage: {{ .Values.storage.size | quote }}
-  {{- if or (eq .Values.global.provider "aws") (eq .Values.global.provider "azure") -}}
-  {{- if .Values.restore.enabled -}}
+  {{- if or (eq .Values.global.provider "aws") (eq .Values.global.provider "azure") }}
+  {{- if .Values.restore.enabled }}
   dataSource:
     name: {{ .Values.restore.snapshot }}
     kind: VolumeSnapshot
@@ -103,7 +103,7 @@ driver: ebs.csi.aws.com
 parameters:
   tagSpecification_1: "name={{ include "ethnode-clc.resourceName" . }}"
   tagSpecification_2: "network={{ .Values.global.network }}"
-  tagSpecification_3: "clc=teku"
+  tagSpecification_3: "clc={{ .Values.global.clc }}"
 {{- else if eq .Values.global.provider "azure" }}
 driver: disk.csi.azure.com
 {{- end }}  
