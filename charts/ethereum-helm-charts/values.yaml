@@ -14,11 +14,16 @@ global:
     secretPath: "/jwt"
     hostAllowlist: ["*"]  
   # Scheduled VolumeSnapshots of the elc and clc disks via SnapScheduler (aws/azure). Turn on for the
-  # source-of-truth node you want snapshots of. See the README
+  # source-of-truth node you want snapshots of. Same keys as besu-kubernetes. See the README
   snapshot:
     enabled: false
-    # @hourly | @daily | @weekly only: the schedule is also used in a PVC label, which can't hold a cron string
-    schedule: "@weekly"
+    schedule: "@weekly"          # cron (UTC), or @hourly | @daily | @weekly
+    # VolumeSnapshotClass to use. Empty = the chart creates <name>-vsc for each client's disk driver
+    snapshotClassName: ""
+    retention:
+      expires: "168h"            # delete snapshots older than this; empty = no age limit
+      maxCount: 10               # and keep at most this many per disk; empty = no count limit
+    labels: {}                   # extra labels for the VolumeSnapshots it creates
 
 # Create a client's disk from a VolumeSnapshot (aws/azure). Only applies when the PVC is created
 elc:

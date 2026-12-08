@@ -4,9 +4,9 @@ global:
   env: dev
   network: mainnet
   snapshot:
-    # sot (source of truth) node, ie this is what we will create snapshots of
+    # turn on for the source-of-truth node, ie the one we take snapshots of
     enabled: false
-    # use the defaults of hourly, daily, weekly
+    # cron (UTC), or @hourly | @daily | @weekly
     schedule: "@hourly"
 
 elc:

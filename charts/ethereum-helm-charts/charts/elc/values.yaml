@@ -3,10 +3,7 @@ clc: default
 provider: local
 network: test
 env: test
-snapshot:
-  enabled: false
-  # use the defaults of @hourly, @daily, @weekly
-  schedule: "@weekly"
+# Snapshots are configured for both clients in the umbrella chart: global.snapshot
 restore:
   enabled: false
   # restore from a particular volumesnapshot

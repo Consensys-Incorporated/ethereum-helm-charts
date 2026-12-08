@@ -56,47 +56,40 @@ metadata:
   labels:
     name: {{ include "ethnode-elc.resourceName" . }}
     {{- if or (eq .Values.global.provider "aws") (eq .Values.global.provider "azure") }}
-    {{ if .Values.global.snapshot.enabled -}}
-    "schedule/{{ .Values.global.snapshot.schedule | replace "@" ""}}": "enabled"
-    {{- end }}
-    {{- include "ethnode-elc.labels" . | nindent 4 }}  
+    {{- include "ethnode-elc.labels" . | nindent 4 }}
     {{- end }}
   namespace: {{ include "ethnode.namespace" . }}
-spec: 
+spec:
   accessModes:
     - ReadWriteOnce
-  {{- if or (eq .Values.global.provider "aws") (eq .Values.global.provider "azure") }}  
+  {{- if or (eq .Values.global.provider "aws") (eq .Values.global.provider "azure") }}
   storageClassName: {{ include "ethnode-elc.resourceName" . }}-storage
   {{- else if eq .Values.global.provider "local" }}
   storageClassName: ""
   volumeName: {{ include "ethnode-elc.resourceName" . }}-storage
   {{- end }}
-  resources: 
+  resources:
     requests:
       storage: {{ .Values.storage.size | quote }}
-  {{- if or (eq .Values.global.provider "aws") (eq .Values.global.provider "azure") }}
-  {{- if .Values.restore.enabled }}
+  {{- if and .Values.restore.enabled (or (eq .Values.global.provider "aws") (eq .Values.global.provider "azure")) }}
+  # Create the disk from a VolumeSnapshot. A PVC's source is fixed once it exists, so this only applies
+  # when the PVC is created
   dataSource:
-    name: {{ .Values.restore.snapshot }}
+    name: {{ required "restore.snapshot must name a VolumeSnapshot when restore.enabled is true" .Values.restore.snapshot }}
     kind: VolumeSnapshot
     apiGroup: snapshot.storage.k8s.io
   {{- end }}
-  {{- end }}
 
-
-
-{{- if or (eq .Values.global.provider "aws") (eq .Values.global.provider "azure") }}
-
-{{ if .Values.global.snapshot.enabled  -}}
-
+{{- $snap := .Values.global.snapshot | default dict }}
+{{- if and $snap.enabled (or (eq .Values.global.provider "aws") (eq .Values.global.provider "azure")) }}
+{{- if not $snap.snapshotClassName }}
 ---
 apiVersion: snapshot.storage.k8s.io/v1
 kind: VolumeSnapshotClass
 metadata:
   name: {{ include "ethnode-elc.resourceName" . }}-vsc
   labels:
-    {{- include "ethnode-elc.labels" . | nindent 4 }}  
-  namespace: {{ include "ethnode.namespace" . }}
+    {{- include "ethnode-elc.labels" . | nindent 4 }}
 deletionPolicy: Delete
 {{- if eq .Values.global.provider "aws" }}
 driver: ebs.csi.aws.com
@@ -105,36 +98,45 @@ parameters:
   tagSpecification_2: "network={{ .Values.global.network }}"
   tagSpecification_3: "elc={{ .Values.global.elc }}"
   tagSpecification_4: "data-storage-format={{ .Values.settings.dataStorageFormat }}"
-  tagSpecification_5: "sync-mode={{ .Values.settings.syncMode }}"  
-{{- else if eq .Values.global.provider "azure" }}
+  tagSpecification_5: "sync-mode={{ .Values.settings.syncMode }}"
+{{- else }}
 driver: disk.csi.azure.com
-{{- end }}  
-
+parameters:
+  incremental: "true"   # Premium SSD v2 and Ultra Disk only support incremental snapshots
+{{- end }}
+{{- end }}
 ---
+# Needs SnapScheduler (snapscheduler.backube/v1 CRDs) installed in the cluster, like the ServiceMonitor needs prometheus-operator
 apiVersion: snapscheduler.backube/v1
 kind: SnapshotSchedule
 metadata:
-  name:  {{ include "ethnode-elc.resourceName" . }}-vss
+  name: {{ include "ethnode-elc.resourceName" . }}-vss
+  labels:
+    {{- include "ethnode-elc.labels" . | nindent 4 }}
   namespace: {{ include "ethnode.namespace" . }}
 spec:
   claimSelector:
     matchLabels:
       name: {{ include "ethnode-elc.resourceName" . }}
-      "schedule/{{ .Values.global.snapshot.schedule | replace "@" ""}}": "enabled"
-      {{- include "ethnode-elc.labels" . | nindent 6 }}      
-  schedule: "{{ .Values.global.snapshot.schedule }}"
+      app.kubernetes.io/release: {{ .Release.Name }}
+  schedule: {{ $snap.schedule | default "@weekly" | quote }}
+  {{- with ($snap.retention | default (dict "expires" "168h" "maxCount" 10)) }}
+  {{- if or .expires .maxCount }}
   retention:
-    # retained specified in hours. (168h = 1 week)
-    expires: "168h"
-    maxCount: 10  # optional
-  # set of labels can be added to each VolumeSnapshot object
+    {{- with .expires }}
+    expires: {{ . | quote }}
+    {{- end }}
+    {{- with .maxCount }}
+    maxCount: {{ . }}
+    {{- end }}
+  {{- end }}
+  {{- end }}
   snapshotTemplate:
-    labels:  
+    snapshotClassName: {{ $snap.snapshotClassName | default (printf "%s-vsc" (include "ethnode-elc.resourceName" .)) }}
+    labels:
       name: {{ include "ethnode-elc.resourceName" . }}
-      {{- include "ethnode-elc.labels" . | nindent 6 }}  
-    snapshotClassName: {{ include "ethnode-elc.resourceName" . }}-vsc
-
-
-{{- end }}
-
+      {{- include "ethnode-elc.labels" . | nindent 6 }}
+      {{- with $snap.labels }}
+      {{- toYaml . | nindent 6 }}
+      {{- end }}
 {{- end }}

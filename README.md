@@ -113,38 +113,89 @@ On `aws` and `azure`, the chart can snapshot the elc and clc disks on a schedule
 
 You usually only snapshot one source-of-truth node per network, then restore other nodes from it to skip the initial sync.
 
-**Taking snapshots.** Turn it on in `global`, which covers both clients:
+**What a release owns.** Each client has its own disk, and the chart owns its PVC, so the disk's size, source snapshot and lifetime all come from the values:
+
+```
+ethnode release
+  ├─ elc (and the same again for clc)
+  │    ├─ PVC <name>-pvc                   size: elc.storage.size, created from: elc.restore.snapshot
+  │    │    └─ cloud disk
+  │    ├─ StorageClass <name>-storage
+  │    └─ VolumeSnapshotClass <name>-vsc, SnapshotSchedule <name>-vss   (global.snapshot.enabled)
+  └─ clc ...
+```
+
+`<name>` is the client's resource name, for example `dev-elc-bu-tk-sepolia-t`. List the PVCs with `kubectl get pvc -n <namespace>`.
+
+### Taking snapshots
+
+Turn it on in `global`, which covers both clients:
 
 ```yaml
 global:
   snapshot:
     enabled: true
-    schedule: "@daily"          # @hourly | @daily | @weekly
+    schedule: "0 20 * * *"       # cron, evaluated in UTC; or @hourly | @daily | @weekly (the default)
+    retention:
+      expires: "168h"            # the defaults: delete after a week, keep at most 10
+      maxCount: 7
 ```
 
-For each client this creates:
-- a `<name>-vsc` VolumeSnapshotClass for the disk's CSI driver (`ebs.csi.aws.com` or `disk.csi.azure.com`). On AWS the snapshots are tagged with the node's name, network, client, storage format and sync mode;
-- a `<name>-vss` SnapshotSchedule. It keeps snapshots for a week (`expires: 168h`), and at most 10;
-- a `schedule/<hourly|daily|weekly>: enabled` label on the PVC, which the schedule selects on. That's why only the three shortcuts work: a cron string isn't a valid label.
+For each client this creates a `<name>-vss` SnapshotSchedule for its PVC and a `<name>-vsc` VolumeSnapshotClass for the disk's driver. The class is incremental on Azure, which Premium SSD v2 and Ultra Disk require. On AWS the snapshots are tagged with the node's name, network and client. To use an existing class instead, set `global.snapshot.snapshotClassName`. `global.snapshot.labels` adds labels to the snapshots. See [SnapScheduler usage](https://backube.github.io/snapscheduler/usage.html) for the schedule and retention options.
 
-Check it with `kubectl get snapshotschedule -n <namespace>` (`status.nextSnapshotTime`) and `kubectl get volumesnapshot -n <namespace>`. A new snapshot isn't usable straight away. The cloud copies the data in the background, and you can only restore from it once `READYTOUSE` is `true`. Snapshots are crash-consistent, since they're taken while the clients are running.
+Check it with `kubectl get snapshotschedule -n <namespace>` (`status.nextSnapshotTime`) and `kubectl get volumesnapshot -n <namespace>`.
 
-**Restoring a disk.** Set the snapshot per client:
+- **A snapshot isn't usable straight away.** The cloud copies the data in the background, and you can only restore from a snapshot once its `READYTOUSE` is `true`. On a 50Gi Azure Premium SSD v2 disk this took between 3.5 and 10 minutes. Larger disks take longer.
+- **Snapshots are crash-consistent.** They're taken while the clients are running, as if the power were pulled.
+
+**Taking a manual snapshot.** If you need a snapshot outside the schedule, for example just before a risky change, create a `VolumeSnapshot` of the client's PVC with the same class:
+
+```bash
+kubectl apply -f - <<YAML
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshot
+metadata:
+  name: <name>-manual-$(date -u +%Y%m%d%H%M)
+  namespace: <namespace>
+spec:
+  volumeSnapshotClassName: <name>-vsc      # or your global.snapshot.snapshotClassName
+  source:
+    persistentVolumeClaimName: <name>-pvc
+YAML
+kubectl -n <namespace> get volumesnapshot -w      # wait for READYTOUSE true
+```
+
+SnapScheduler doesn't manage manual snapshots, so retention doesn't delete them. Delete them yourself with `kubectl delete volumesnapshot` when you no longer need them.
+
+### Restoring from a snapshot
+
+Pick a snapshot with `READYTOUSE` `true` (`kubectl get volumesnapshot -n <namespace>`). The client you restore into must be the same client, with the same storage format, as the one the snapshot came from, and its disk must be at least as big as the snapshot.
+
+*Example 1: a new node from a snapshot*, e.g. to replace a lost node or add one without a long sync. Set the snapshot per client. It can be one the schedule took or a manual one:
 
 ```yaml
 elc:
   restore:
     enabled: true
-    snapshot: <volumesnapshot-name>   # a ready VolumeSnapshot in the release namespace
+    snapshot: <elc-volumesnapshot-name>
 clc:
   restore:
     enabled: true
-    snapshot: <volumesnapshot-name>
+    snapshot: <clc-volumesnapshot-name>
 ```
 
-The snapshot becomes the PVC's `dataSource`. Kubernetes only uses it when the PVC is created, so it applies to a new release, or after you delete the existing PVC. The restored node has to run the same client and storage format as the node the snapshot came from.
+Install the release. Each PVC is created from its snapshot, and the clients start at the snapshot's block and sync the rest from their peers.
 
-See [SnapScheduler usage](https://backube.github.io/snapscheduler/usage.html) and [Kubernetes volume snapshots](https://kubernetes.io/docs/concepts/storage/volume-snapshots/).
+*Example 2: a node's data is corrupt.* Don't repair it in place. Remove the node (`helm uninstall`, or remove it from your GitOps repo), which deletes its PVCs and disks, then add it back as in example 1 from an earlier snapshot.
+
+After a restore, leave `restore` set. Kubernetes ignores it once the PVC exists (a PVC's source can't change), so the node runs, snapshots and upgrades as normal.
+
+### Growing and deleting the disks
+
+- **Growing.** Raise `elc.storage.size` or `clc.storage.size` and upgrade. The PVC is patched, and the cloud grows the disk and filesystem (`storage.allowVolumeExpansion` is `true` by default). Disks can only grow. If the resize fails at the cloud (for example a quota), fix that and grow the PVC by hand with `kubectl patch pvc <name>-pvc -p '{"spec":{"resources":{"requests":{"storage":"<size>"}}}}'`, keeping the value at the same size.
+- **Deleting.** Removing the release deletes its PVCs and disks with it (`storage.reclaimPolicy: Delete`), along with the StorageClasses, snapshot classes and schedules. The VolumeSnapshots it took are kept, because they're backups: delete them with `kubectl delete volumesnapshot`.
+
+See [Kubernetes volume snapshots](https://kubernetes.io/docs/concepts/storage/volume-snapshots/).
 
 ## ArgoCD / GitOps
 
